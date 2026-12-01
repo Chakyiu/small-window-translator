@@ -10,8 +10,9 @@ use crate::ui;
 use crate::vocab::{self, NewWord};
 use crate::AppCommand;
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent,
-    MouseButton, SharedString, Subscription, Timer, Window, actions, div, prelude::*, px, size,
+    App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, Focusable, HighlightStyle,
+    KeyBinding, KeyDownEvent, MouseButton, Pixels, ScrollHandle, SharedString, StyledText,
+    Subscription, Timer, Window, actions, div, point, prelude::*, px, size,
 };
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -47,6 +48,10 @@ pub struct PopupView {
     status: SharedString,
     results: Vec<TranslateResult>,
     collapsed: Vec<String>,
+    query_body_expanded: bool,
+    query_body_scroll: ScrollHandle,
+    result_body_expanded: Vec<bool>,
+    result_body_scrolls: Vec<ScrollHandle>,
     picker: Picker,
     pinned: bool,
     editing: bool,
@@ -128,6 +133,10 @@ impl PopupView {
             },
             results: Vec::new(),
             collapsed: Vec::new(),
+            query_body_expanded: false,
+            query_body_scroll: ScrollHandle::new(),
+            result_body_expanded: Vec::new(),
+            result_body_scrolls: Vec::new(),
             picker: Picker::None,
             pinned: false,
             editing: false,
@@ -154,6 +163,8 @@ impl PopupView {
     pub fn set_results(&mut self, results: Vec<TranslateResult>, cx: &mut Context<Self>) {
         let ok = results.iter().filter(|r| r.output.is_ok()).count();
         self.status = format!("{ok}/{} providers", results.len()).into();
+        self.result_body_expanded = vec![false; results.len()];
+        self.result_body_scrolls = (0..results.len()).map(|_| ScrollHandle::new()).collect();
         self.results = results;
         self.refresh_saved();
         cx.notify();
@@ -162,6 +173,8 @@ impl PopupView {
     pub fn mark_busy(&mut self, cx: &mut Context<Self>) {
         self.status = "Translating…".into();
         self.results.clear();
+        self.result_body_expanded.clear();
+        self.result_body_scrolls.clear();
         cx.notify();
     }
 
@@ -190,6 +203,9 @@ impl PopupView {
     }
 
     fn confirm(&mut self, _: &ConfirmQuery, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            return;
+        }
         self.editing = false;
         self.request_translate();
         cx.notify();
@@ -376,6 +392,7 @@ impl PopupView {
     fn clear_query(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.query.clear();
         self.results.clear();
+        self.reset_body_expansion();
         self.permission_hint = None;
         self.editing = true;
         self.status = "Cleared".into();
@@ -496,6 +513,33 @@ impl PopupView {
         cx.notify();
     }
 
+    fn toggle_query_body(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.query_body_expanded = !self.query_body_expanded;
+        if !self.query_body_expanded {
+            self.query_body_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    fn toggle_result_body(
+        &mut self,
+        index: usize,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(expanded) = self.result_body_expanded.get_mut(index) else {
+            return;
+        };
+        *expanded = !*expanded;
+        if !*expanded {
+            if let Some(scroll) = self.result_body_scrolls.get(index) {
+                scroll.set_offset(point(px(0.), px(0.)));
+            }
+        }
+        cx.notify();
+    }
+
     fn toggle_picker(&mut self, side: Picker, cx: &mut Context<Self>) {
         self.picker = if self.picker == side {
             Picker::None
@@ -542,6 +586,7 @@ impl PopupView {
         self.detected = translate::detect_source(&self.query, "auto");
         self.status = "Translating…".into();
         self.results.clear();
+        self.reset_body_expansion();
         let _ = self.tx.send(AppCommand::Retranslate {
             text: self.query.clone(),
             source_lang: self.source_lang.clone(),
@@ -581,6 +626,13 @@ impl PopupView {
 
     fn refresh_saved(&mut self) {
         self.saved = vocab::is_saved(&self.query, self.display_source_code(), &self.target_lang);
+    }
+
+    fn reset_body_expansion(&mut self) {
+        self.query_body_expanded = false;
+        self.query_body_scroll.set_offset(point(px(0.), px(0.)));
+        self.result_body_expanded.clear();
+        self.result_body_scrolls.clear();
     }
 
     fn save_entry(&self, translation: String, provider: &str) -> NewWord {
@@ -653,7 +705,7 @@ impl Focusable for PopupView {
 }
 
 impl Render for PopupView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.show_vocab {
             if let Some(vocab) = self.vocab.clone() {
                 return ui::page()
@@ -699,7 +751,7 @@ impl Render for PopupView {
             .on_key_down(cx.listener(Self::on_key))
             .overflow_y_scroll()
             .child(self.chrome(cx))
-            .child(self.query_block(cx))
+            .child(self.query_block(window, cx))
             .child(self.lang_bar(cx))
             .children(self.picker_panel(cx))
             .children(self.permission_hint.clone().map(|hint| {
@@ -708,7 +760,7 @@ impl Render for PopupView {
                     .pt_2()
                     .child(ui::banner(ui::BannerKind::Warn, hint.to_string()))
             }))
-            .child(self.results_list(cx))
+            .child(self.results_list(window, cx))
             .into_any_element()
     }
 }
@@ -775,7 +827,7 @@ impl PopupView {
             )
     }
 
-    fn query_block(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn query_block(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = if self.query.is_empty() {
             if self.editing {
                 "│".to_string()
@@ -788,6 +840,24 @@ impl PopupView {
             self.query.clone()
         };
         let empty = self.query.is_empty();
+        let fit = if empty || self.editing {
+            AdaptiveTextFit::Base
+        } else {
+            adaptive_text_fit(
+                &self.query,
+                available_width(window, 32.),
+                theme::QUERY_TEXT_BASE,
+                theme::QUERY_TEXT_COMPACT,
+                gpui::FontWeight::SEMIBOLD,
+                window,
+            )
+        };
+        let font_size = match fit {
+            AdaptiveTextFit::Base => theme::QUERY_TEXT_BASE,
+            AdaptiveTextFit::Compact => theme::QUERY_TEXT_COMPACT,
+            AdaptiveTextFit::Dense => theme::QUERY_TEXT_DENSE,
+        };
+        let dense = fit == AdaptiveTextFit::Dense;
         let detected = if self.recording {
             "Listening…".to_string()
         } else if self.status.as_ref() == "Transcribing…" {
@@ -812,11 +882,28 @@ impl PopupView {
                     .id("query")
                     .cursor_text()
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::focus_query))
-                    .text_xl()
+                    .text_size(px(font_size))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if empty { theme::muted() } else { theme::text() })
+                    .when(dense && !self.query_body_expanded, |el| {
+                        el.line_clamp(3)
+                            .max_h(px(three_line_height(font_size)))
+                            .overflow_hidden()
+                    })
+                    .when(dense && self.query_body_expanded, |el| {
+                        el.max_h(px(theme::RESULT_BODY_MAX_H))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.query_body_scroll)
+                    })
                     .child(query),
             )
+            .when(dense, |el| {
+                el.child(text_toggle_button(
+                    "query-body-toggle",
+                    self.query_body_expanded,
+                    cx.listener(Self::toggle_query_body),
+                ))
+            })
             .child(
                 div()
                     .flex()
@@ -986,7 +1073,7 @@ impl PopupView {
         )
     }
 
-    fn results_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn results_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut cards = Vec::new();
         if self.results.is_empty() && self.status.as_ref() == "Translating…" {
             cards.push(
@@ -1014,7 +1101,38 @@ impl PopupView {
             let toggle = cx.listener(move |this, _, _, cx| {
                 this.toggle_card(provider, cx);
             });
-            let (primary, extra) = split_translation(&body);
+            let toggle_body = cx.listener(move |this, ev, window, cx| {
+                this.toggle_result_body(index, ev, window, cx);
+            });
+            let body_text = body.trim().to_string();
+            let fit = if ok && !body_text.is_empty() {
+                adaptive_text_fit(
+                    &body_text,
+                    available_width(window, 50.),
+                    theme::RESULT_TEXT_BASE,
+                    theme::RESULT_TEXT_COMPACT,
+                    gpui::FontWeight::NORMAL,
+                    window,
+                )
+            } else {
+                AdaptiveTextFit::Base
+            };
+            let font_size = match fit {
+                AdaptiveTextFit::Base => theme::RESULT_TEXT_BASE,
+                AdaptiveTextFit::Compact => theme::RESULT_TEXT_COMPACT,
+                AdaptiveTextFit::Dense => theme::RESULT_TEXT_DENSE,
+            };
+            let dense = ok && fit == AdaptiveTextFit::Dense;
+            let body_expanded = self
+                .result_body_expanded
+                .get(index)
+                .copied()
+                .unwrap_or(false);
+            let body_scroll = self
+                .result_body_scrolls
+                .get(index)
+                .cloned()
+                .unwrap_or_default();
             let wordlike = self.query.chars().count() <= 32 && !self.query.contains('\n');
 
             cards.push(
@@ -1078,31 +1196,30 @@ impl PopupView {
                                 .child(
                                     div()
                                         .id(("result-body", index))
-                                        .max_h(px(theme::RESULT_BODY_MAX_H))
                                         .min_h(px(0.))
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(if ok {
-                                                    theme::text()
-                                                } else {
-                                                    theme::danger()
-                                                })
-                                                .child(primary.to_string()),
-                                        )
-                                        .when(!extra.is_empty() && ok, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme::muted())
-                                                    .child(extra.to_string()),
-                                            )
-                                        }),
-                                ),
+                                        .text_size(px(font_size))
+                                        .text_color(if ok { theme::text() } else { theme::danger() })
+                                        .when(dense && !body_expanded, |el| {
+                                            el.line_clamp(3)
+                                                .max_h(px(three_line_height(font_size)))
+                                                .overflow_hidden()
+                                        })
+                                        .when(!(dense && !body_expanded), |el| {
+                                            el.max_h(px(theme::RESULT_BODY_MAX_H))
+                                                .overflow_y_scroll()
+                                        })
+                                        .when(dense && body_expanded, |el| {
+                                            el.track_scroll(&body_scroll)
+                                        })
+                                        .child(continuous_text(&body_text, ok)),
+                                )
+                                .when(dense, |el| {
+                                    el.child(text_toggle_button(
+                                        ("result-body-toggle", index),
+                                        body_expanded,
+                                        toggle_body,
+                                    ))
+                                }),
                         )
                         .when(ok, |el| {
                             el.child(
@@ -1142,9 +1259,125 @@ impl PopupView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdaptiveTextFit {
+    Base,
+    Compact,
+    Dense,
+}
+
+fn available_width(window: &Window, inset: f32) -> Pixels {
+    let width = window.viewport_size().width - px(inset);
+    if width < px(1.) { px(1.) } else { width }
+}
+
+fn measure_line_count(
+    text: &str,
+    width: Pixels,
+    font_size: f32,
+    weight: gpui::FontWeight,
+    window: &Window,
+) -> usize {
+    let mut style = window.text_style();
+    style.font_size = px(font_size).into();
+    style.font_weight = weight;
+    let run = style.to_run(text.len());
+    let Ok(lines) = window.text_system().shape_text(
+        SharedString::from(text.to_string()),
+        px(font_size),
+        &[run],
+        Some(width),
+        None,
+    ) else {
+        return usize::MAX;
+    };
+    lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum()
+}
+
+fn fit_for_line_counts(base_lines: usize, compact_lines: usize) -> AdaptiveTextFit {
+    if base_lines <= 3 {
+        AdaptiveTextFit::Base
+    } else if compact_lines <= 3 {
+        AdaptiveTextFit::Compact
+    } else {
+        AdaptiveTextFit::Dense
+    }
+}
+
+fn adaptive_text_fit(
+    text: &str,
+    width: Pixels,
+    base_size: f32,
+    compact_size: f32,
+    weight: gpui::FontWeight,
+    window: &Window,
+) -> AdaptiveTextFit {
+    fit_for_line_counts(
+        measure_line_count(text, width, base_size, weight, window),
+        measure_line_count(text, width, compact_size, weight, window),
+    )
+}
+
+fn three_line_height(font_size: f32) -> f32 {
+    font_size * 1.618034 * 3.
+}
+
+fn continuous_text(text: &str, mute_extra: bool) -> StyledText {
+    let styled = StyledText::new(text.to_string());
+    if !mute_extra {
+        return styled;
+    }
+    if let Some(newline) = text.find('\n') {
+        let start = newline + 1;
+        if start < text.len() {
+            return styled.with_highlights([(
+                start..text.len(),
+                HighlightStyle {
+                    color: Some(theme::muted().into()),
+                    ..Default::default()
+                },
+            )]);
+        }
+    }
+    styled
+}
+
+fn text_toggle_button(
+    id: impl Into<gpui::ElementId>,
+    expanded: bool,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .min_w(px(44.))
+        .min_h(px(44.))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(theme::link())
+        .hover(|s| s.underline())
+        .focus(|s| s.border_2().border_color(theme::accent()))
+        .tab_index(0)
+        .on_click(handler)
+        .child(if expanded { "Show less" } else { "Show more" })
+}
+
 fn split_translation(text: &str) -> (&str, &str) {
     match text.find('\n') {
         Some(i) => (text[..i].trim(), text[i + 1..].trim()),
         None => (text.trim(), ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdaptiveTextFit, fit_for_line_counts};
+
+    #[test]
+    fn adaptive_fit_uses_compact_before_dense() {
+        assert_eq!(fit_for_line_counts(3, 3), AdaptiveTextFit::Base);
+        assert_eq!(fit_for_line_counts(4, 3), AdaptiveTextFit::Compact);
+        assert_eq!(fit_for_line_counts(4, 4), AdaptiveTextFit::Dense);
     }
 }
