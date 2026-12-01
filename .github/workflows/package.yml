@@ -65,10 +65,37 @@ jobs:
         with:
           tool: cargo-packager@0.11.7
 
+      - name: Pre-seed AppRun cache
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) sha256="f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f" ;;
+            aarch64) sha256="072f17c0895a85c490282fe5395c5007e5fc75da727e553b3b8fb680feb11578" ;;
+            *) echo "::error::unsupported Linux architecture for AppRun cache: $arch"; exit 1 ;;
+          esac
+          cache_dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$cache_dir"
+          curl -fL --retry 5 --retry-all-errors -o "$cache_dir/AppRun-$arch" \
+            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
+          echo "$sha256  $cache_dir/AppRun-$arch" | sha256sum -c -
+          chmod 0755 "$cache_dir/AppRun-$arch"
+
       - name: Package
         if: runner.os != 'macOS'
         shell: bash
-        run: cargo packager --release --formats "${{ matrix.formats }}"
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if cargo packager --release --formats "${{ matrix.formats }}"; then
+              exit 0
+            fi
+            echo "::warning::cargo packager attempt ${attempt} failed; retrying"
+            sleep 20
+          done
+          exit 1
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
