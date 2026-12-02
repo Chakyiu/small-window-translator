@@ -840,24 +840,28 @@ impl PopupView {
             self.query.clone()
         };
         let empty = self.query.is_empty();
-        let fit = if empty || self.editing {
-            AdaptiveTextFit::Base
-        } else {
-            adaptive_text_fit(
+        let font_size = theme::QUERY_TEXT_BASE;
+        let width = available_width(window, 32.);
+        let collapsible = !empty
+            && !self.editing
+            && measure_line_count(
                 &self.query,
-                available_width(window, 32.),
-                theme::QUERY_TEXT_BASE,
-                theme::QUERY_TEXT_COMPACT,
+                width,
+                font_size,
+                gpui::FontWeight::SEMIBOLD,
+                window,
+            ) > 3;
+        let query = if collapsible && !self.query_body_expanded {
+            collapsed_body_text(
+                &self.query,
+                width,
+                font_size,
                 gpui::FontWeight::SEMIBOLD,
                 window,
             )
+        } else {
+            query
         };
-        let font_size = match fit {
-            AdaptiveTextFit::Base => theme::QUERY_TEXT_BASE,
-            AdaptiveTextFit::Compact => theme::QUERY_TEXT_COMPACT,
-            AdaptiveTextFit::Dense => theme::QUERY_TEXT_DENSE,
-        };
-        let dense = fit == AdaptiveTextFit::Dense;
         let detected = if self.recording {
             "Listening…".to_string()
         } else if self.status.as_ref() == "Transcribing…" {
@@ -885,19 +889,17 @@ impl PopupView {
                     .text_size(px(font_size))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if empty { theme::muted() } else { theme::text() })
-                    .when(dense && !self.query_body_expanded, |el| {
+                    .when(collapsible && !self.query_body_expanded, |el| {
                         el.line_clamp(3)
-                            .max_h(px(three_line_height(font_size)))
-                            .overflow_hidden()
                     })
-                    .when(dense && self.query_body_expanded, |el| {
+                    .when(collapsible && self.query_body_expanded, |el| {
                         el.max_h(px(theme::RESULT_BODY_MAX_H))
                             .overflow_y_scroll()
                             .track_scroll(&self.query_body_scroll)
                     })
                     .child(query),
             )
-            .when(dense, |el| {
+            .when(collapsible, |el| {
                 el.child(text_toggle_button(
                     "query-body-toggle",
                     self.query_body_expanded,
@@ -1105,24 +1107,17 @@ impl PopupView {
                 this.toggle_result_body(index, ev, window, cx);
             });
             let body_text = body.trim().to_string();
-            let fit = if ok && !body_text.is_empty() {
-                adaptive_text_fit(
+            let font_size = theme::RESULT_TEXT_BASE;
+            let width = available_width(window, 50.);
+            let collapsible = ok
+                && !body_text.is_empty()
+                && measure_line_count(
                     &body_text,
-                    available_width(window, 50.),
-                    theme::RESULT_TEXT_BASE,
-                    theme::RESULT_TEXT_COMPACT,
+                    width,
+                    font_size,
                     gpui::FontWeight::NORMAL,
                     window,
-                )
-            } else {
-                AdaptiveTextFit::Base
-            };
-            let font_size = match fit {
-                AdaptiveTextFit::Base => theme::RESULT_TEXT_BASE,
-                AdaptiveTextFit::Compact => theme::RESULT_TEXT_COMPACT,
-                AdaptiveTextFit::Dense => theme::RESULT_TEXT_DENSE,
-            };
-            let dense = ok && fit == AdaptiveTextFit::Dense;
+                ) > 3;
             let body_expanded = self
                 .result_body_expanded
                 .get(index)
@@ -1133,6 +1128,17 @@ impl PopupView {
                 .get(index)
                 .cloned()
                 .unwrap_or_default();
+            let display_body = if collapsible && !body_expanded {
+                collapsed_body_text(
+                    &body_text,
+                    width,
+                    font_size,
+                    gpui::FontWeight::NORMAL,
+                    window,
+                )
+            } else {
+                body_text.clone()
+            };
             let wordlike = self.query.chars().count() <= 32 && !self.query.contains('\n');
 
             cards.push(
@@ -1199,21 +1205,19 @@ impl PopupView {
                                         .min_h(px(0.))
                                         .text_size(px(font_size))
                                         .text_color(if ok { theme::text() } else { theme::danger() })
-                                        .when(dense && !body_expanded, |el| {
+                                        .when(collapsible && !body_expanded, |el| {
                                             el.line_clamp(3)
-                                                .max_h(px(three_line_height(font_size)))
-                                                .overflow_hidden()
                                         })
-                                        .when(!(dense && !body_expanded), |el| {
+                                        .when(!(collapsible && !body_expanded), |el| {
                                             el.max_h(px(theme::RESULT_BODY_MAX_H))
                                                 .overflow_y_scroll()
                                         })
-                                        .when(dense && body_expanded, |el| {
+                                        .when(collapsible && body_expanded, |el| {
                                             el.track_scroll(&body_scroll)
                                         })
-                                        .child(continuous_text(&body_text, ok)),
+                                        .child(continuous_text(&display_body, ok)),
                                 )
-                                .when(dense, |el| {
+                                .when(collapsible, |el| {
                                     el.child(text_toggle_button(
                                         ("result-body-toggle", index),
                                         body_expanded,
@@ -1259,13 +1263,6 @@ impl PopupView {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdaptiveTextFit {
-    Base,
-    Compact,
-    Dense,
-}
-
 fn available_width(window: &Window, inset: f32) -> Pixels {
     let width = window.viewport_size().width - px(inset);
     if width < px(1.) { px(1.) } else { width }
@@ -1294,32 +1291,37 @@ fn measure_line_count(
     lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum()
 }
 
-fn fit_for_line_counts(base_lines: usize, compact_lines: usize) -> AdaptiveTextFit {
-    if base_lines <= 3 {
-        AdaptiveTextFit::Base
-    } else if compact_lines <= 3 {
-        AdaptiveTextFit::Compact
-    } else {
-        AdaptiveTextFit::Dense
-    }
-}
-
-fn adaptive_text_fit(
+fn collapsed_body_text(
     text: &str,
     width: Pixels,
-    base_size: f32,
-    compact_size: f32,
+    font_size: f32,
     weight: gpui::FontWeight,
     window: &Window,
-) -> AdaptiveTextFit {
-    fit_for_line_counts(
-        measure_line_count(text, width, base_size, weight, window),
-        measure_line_count(text, width, compact_size, weight, window),
-    )
+) -> String {
+    collapse_to_three_lines(text, |candidate| {
+        measure_line_count(candidate, width, font_size, weight, window)
+    })
 }
 
-fn three_line_height(font_size: f32) -> f32 {
-    font_size * 1.618034 * 3.
+fn collapse_to_three_lines(text: &str, mut line_count: impl FnMut(&str) -> usize) -> String {
+    if line_count(text) <= 3 {
+        return text.to_string();
+    }
+
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    boundaries.push(text.len());
+    let mut low = 0;
+    let mut high = boundaries.len() - 1;
+    while low < high {
+        let mid = (low + high + 1) / 2;
+        let candidate = format!("{}…", &text[..boundaries[mid]]);
+        if line_count(&candidate) <= 3 {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    format!("{}…", &text[..boundaries[low]])
 }
 
 fn continuous_text(text: &str, mute_extra: bool) -> StyledText {
@@ -1372,12 +1374,40 @@ fn split_translation(text: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdaptiveTextFit, fit_for_line_counts};
+    use super::collapse_to_three_lines;
+
+    fn fixed_width_lines(text: &str, width: usize) -> usize {
+        text.split('\n')
+            .map(|line| line.chars().count().max(1).div_ceil(width))
+            .sum()
+    }
 
     #[test]
-    fn adaptive_fit_uses_compact_before_dense() {
-        assert_eq!(fit_for_line_counts(3, 3), AdaptiveTextFit::Base);
-        assert_eq!(fit_for_line_counts(4, 3), AdaptiveTextFit::Compact);
-        assert_eq!(fit_for_line_counts(4, 4), AdaptiveTextFit::Dense);
+    fn collapse_keeps_text_that_fits() {
+        let text = "one\ntwo\nthree";
+        assert_eq!(
+            collapse_to_three_lines(text, |candidate| fixed_width_lines(candidate, 10)),
+            text
+        );
+    }
+
+    #[test]
+    fn collapse_adds_ellipsis_without_using_fourth_line() {
+        assert_eq!(
+            collapse_to_three_lines("one\ntwo\nthree\nfour", |candidate| {
+                fixed_width_lines(candidate, 10)
+            }),
+            "one\ntwo\nthree…"
+        );
+    }
+
+    #[test]
+    fn collapse_uses_available_width() {
+        assert_eq!(
+            collapse_to_three_lines("abcdefghijklmnopqrstuvwxyz0123456789", |candidate| {
+                fixed_width_lines(candidate, 10)
+            }),
+            "abcdefghijklmnopqrstuvwxyz012…"
+        );
     }
 }
