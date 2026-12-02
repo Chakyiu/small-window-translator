@@ -10,10 +10,12 @@ use crate::ui;
 use crate::vocab::{self, NewWord};
 use crate::AppCommand;
 use gpui::{
-    App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, Focusable, HighlightStyle,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, HighlightStyle,
     KeyBinding, KeyDownEvent, MouseButton, Pixels, ScrollHandle, SharedString, StyledText,
     Subscription, Timer, Window, actions, div, point, prelude::*, px, size,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -48,9 +50,7 @@ pub struct PopupView {
     status: SharedString,
     results: Vec<TranslateResult>,
     collapsed: Vec<String>,
-    query_body_expanded: bool,
     query_body_scroll: ScrollHandle,
-    result_body_expanded: Vec<bool>,
     result_body_scrolls: Vec<ScrollHandle>,
     picker: Picker,
     pinned: bool,
@@ -133,9 +133,7 @@ impl PopupView {
             },
             results: Vec::new(),
             collapsed: Vec::new(),
-            query_body_expanded: false,
             query_body_scroll: ScrollHandle::new(),
-            result_body_expanded: Vec::new(),
             result_body_scrolls: Vec::new(),
             picker: Picker::None,
             pinned: false,
@@ -163,7 +161,6 @@ impl PopupView {
     pub fn set_results(&mut self, results: Vec<TranslateResult>, cx: &mut Context<Self>) {
         let ok = results.iter().filter(|r| r.output.is_ok()).count();
         self.status = format!("{ok}/{} providers", results.len()).into();
-        self.result_body_expanded = vec![false; results.len()];
         self.result_body_scrolls = (0..results.len()).map(|_| ScrollHandle::new()).collect();
         self.results = results;
         self.refresh_saved();
@@ -173,7 +170,6 @@ impl PopupView {
     pub fn mark_busy(&mut self, cx: &mut Context<Self>) {
         self.status = "Translating…".into();
         self.results.clear();
-        self.result_body_expanded.clear();
         self.result_body_scrolls.clear();
         cx.notify();
     }
@@ -392,7 +388,7 @@ impl PopupView {
     fn clear_query(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.query.clear();
         self.results.clear();
-        self.reset_body_expansion();
+        self.reset_body_scroll();
         self.permission_hint = None;
         self.editing = true;
         self.status = "Cleared".into();
@@ -513,33 +509,6 @@ impl PopupView {
         cx.notify();
     }
 
-    fn toggle_query_body(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.query_body_expanded = !self.query_body_expanded;
-        if !self.query_body_expanded {
-            self.query_body_scroll.set_offset(point(px(0.), px(0.)));
-        }
-        cx.notify();
-    }
-
-    fn toggle_result_body(
-        &mut self,
-        index: usize,
-        _: &ClickEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(expanded) = self.result_body_expanded.get_mut(index) else {
-            return;
-        };
-        *expanded = !*expanded;
-        if !*expanded {
-            if let Some(scroll) = self.result_body_scrolls.get(index) {
-                scroll.set_offset(point(px(0.), px(0.)));
-            }
-        }
-        cx.notify();
-    }
-
     fn toggle_picker(&mut self, side: Picker, cx: &mut Context<Self>) {
         self.picker = if self.picker == side {
             Picker::None
@@ -586,7 +555,7 @@ impl PopupView {
         self.detected = translate::detect_source(&self.query, "auto");
         self.status = "Translating…".into();
         self.results.clear();
-        self.reset_body_expansion();
+        self.reset_body_scroll();
         let _ = self.tx.send(AppCommand::Retranslate {
             text: self.query.clone(),
             source_lang: self.source_lang.clone(),
@@ -628,10 +597,8 @@ impl PopupView {
         self.saved = vocab::is_saved(&self.query, self.display_source_code(), &self.target_lang);
     }
 
-    fn reset_body_expansion(&mut self) {
-        self.query_body_expanded = false;
+    fn reset_body_scroll(&mut self) {
         self.query_body_scroll.set_offset(point(px(0.), px(0.)));
-        self.result_body_expanded.clear();
         self.result_body_scrolls.clear();
     }
 
@@ -841,27 +808,19 @@ impl PopupView {
         };
         let empty = self.query.is_empty();
         let font_size = theme::QUERY_TEXT_BASE;
-        let width = available_width(window, 32.);
-        let collapsible = !empty
-            && !self.editing
-            && measure_line_count(
-                &self.query,
-                width,
-                font_size,
-                gpui::FontWeight::SEMIBOLD,
-                window,
-            ) > 3;
-        let query = if collapsible && !self.query_body_expanded {
-            collapsed_body_text(
+        let width = available_width(window, 42.);
+        let line_count = if empty {
+            0
+        } else {
+            measure_line_count(
                 &self.query,
                 width,
                 font_size,
                 gpui::FontWeight::SEMIBOLD,
                 window,
             )
-        } else {
-            query
         };
+        let scrollable = line_count > 3;
         let detected = if self.recording {
             "Listening…".to_string()
         } else if self.status.as_ref() == "Transcribing…" {
@@ -883,30 +842,34 @@ impl PopupView {
             .gap_2()
             .child(
                 div()
-                    .id("query")
-                    .cursor_text()
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::focus_query))
-                    .text_size(px(font_size))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if empty { theme::muted() } else { theme::text() })
-                    .when(collapsible && !self.query_body_expanded, |el| {
-                        el.line_clamp(3)
-                    })
-                    .when(collapsible && self.query_body_expanded, |el| {
-                        el.max_h(px(theme::RESULT_BODY_MAX_H))
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("query")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .cursor_text()
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::focus_query))
+                            .text_size(px(font_size))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if empty { theme::muted() } else { theme::text() })
+                            .max_h(px(three_line_height(font_size)))
                             .overflow_y_scroll()
                             .track_scroll(&self.query_body_scroll)
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    })
-                    .child(query),
+                            .child(query),
+                    )
+                    .when(scrollable, |el| {
+                        el.child(body_scrollbar(
+                            "query-scrollbar",
+                            self.query_body_scroll.clone(),
+                            font_size,
+                            line_count,
+                        ))
+                    }),
             )
-            .when(collapsible, |el| {
-                el.child(text_toggle_button(
-                    "query-body-toggle",
-                    self.query_body_expanded,
-                    cx.listener(Self::toggle_query_body),
-                ))
-            })
             .child(
                 div()
                     .flex()
@@ -1104,33 +1067,11 @@ impl PopupView {
             let toggle = cx.listener(move |this, _, _, cx| {
                 this.toggle_card(provider, cx);
             });
-            let toggle_body = cx.listener(move |this, ev, window, cx| {
-                this.toggle_result_body(index, ev, window, cx);
-            });
             let body_text = body.trim().to_string();
             let font_size = theme::RESULT_TEXT_BASE;
-            let width = available_width(window, 50.);
-            let collapsible = ok
-                && !body_text.is_empty()
-                && measure_line_count(
-                    &body_text,
-                    width,
-                    font_size,
-                    gpui::FontWeight::NORMAL,
-                    window,
-                ) > 3;
-            let body_expanded = self
-                .result_body_expanded
-                .get(index)
-                .copied()
-                .unwrap_or(false);
-            let body_scroll = self
-                .result_body_scrolls
-                .get(index)
-                .cloned()
-                .unwrap_or_default();
-            let display_body = if collapsible && !body_expanded {
-                collapsed_body_text(
+            let width = available_width(window, 58.);
+            let line_count = if !body_text.is_empty() {
+                measure_line_count(
                     &body_text,
                     width,
                     font_size,
@@ -1138,8 +1079,14 @@ impl PopupView {
                     window,
                 )
             } else {
-                body_text.clone()
+                0
             };
+            let scrollable = line_count > 3;
+            let body_scroll = self
+                .result_body_scrolls
+                .get(index)
+                .cloned()
+                .unwrap_or_default();
             let wordlike = self.query.chars().count() <= 32 && !self.query.contains('\n');
 
             cards.push(
@@ -1202,30 +1149,32 @@ impl PopupView {
                                 })
                                 .child(
                                     div()
-                                        .id(("result-body", index))
-                                        .min_h(px(0.))
-                                        .text_size(px(font_size))
-                                        .text_color(if ok { theme::text() } else { theme::danger() })
-                                        .when(collapsible && !body_expanded, |el| {
-                                            el.line_clamp(3)
-                                        })
-                                        .when(!(collapsible && !body_expanded), |el| {
-                                            el.max_h(px(theme::RESULT_BODY_MAX_H))
+                                        .flex()
+                                        .flex_row()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("result-body", index))
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .min_h(px(0.))
+                                                .text_size(px(font_size))
+                                                .text_color(if ok { theme::text() } else { theme::danger() })
+                                                .max_h(px(three_line_height(font_size)))
                                                 .overflow_y_scroll()
-                                        })
-                                        .when(collapsible && body_expanded, |el| {
-                                            el.track_scroll(&body_scroll)
+                                                .track_scroll(&body_scroll)
                                                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                                        })
-                                        .child(continuous_text(&display_body, ok)),
-                                )
-                                .when(collapsible, |el| {
-                                    el.child(text_toggle_button(
-                                        ("result-body-toggle", index),
-                                        body_expanded,
-                                        toggle_body,
-                                    ))
-                                }),
+                                                .child(continuous_text(&body_text, ok)),
+                                        )
+                                        .when(scrollable, |el| {
+                                            el.child(body_scrollbar(
+                                                ("result-scrollbar", index),
+                                                body_scroll.clone(),
+                                                font_size,
+                                                line_count,
+                                            ))
+                                        }),
+                                ),
                         )
                         .when(ok, |el| {
                             el.child(
@@ -1293,37 +1242,114 @@ fn measure_line_count(
     lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum()
 }
 
-fn collapsed_body_text(
-    text: &str,
-    width: Pixels,
-    font_size: f32,
-    weight: gpui::FontWeight,
-    window: &Window,
-) -> String {
-    collapse_to_three_lines(text, |candidate| {
-        measure_line_count(candidate, width, font_size, weight, window)
-    })
+const TEXT_LINE_HEIGHT_RATIO: f32 = 1.618034;
+const BODY_SCROLLBAR_WIDTH: f32 = 6.;
+
+fn three_line_height(font_size: f32) -> f32 {
+    font_size * TEXT_LINE_HEIGHT_RATIO * 3.
 }
 
-fn collapse_to_three_lines(text: &str, mut line_count: impl FnMut(&str) -> usize) -> String {
-    if line_count(text) <= 3 {
-        return text.to_string();
-    }
+fn scrollbar_thumb(viewport_height: f32, content_height: f32, scroll_top: f32) -> (f32, f32) {
+    let thumb_height =
+        (viewport_height * viewport_height / content_height).clamp(18., viewport_height);
+    let thumb_travel = (viewport_height - thumb_height).max(0.);
+    let max_offset = (content_height - viewport_height).max(1.);
+    let thumb_top = (scroll_top / max_offset * thumb_travel).clamp(0., thumb_travel);
+    (thumb_height, thumb_top)
+}
 
-    let mut boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    boundaries.push(text.len());
-    let mut low = 0;
-    let mut high = boundaries.len() - 1;
-    while low < high {
-        let mid = (low + high + 1) / 2;
-        let candidate = format!("{}…", &text[..boundaries[mid]]);
-        if line_count(&candidate) <= 3 {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
+fn scroll_max_offset(scroll: &ScrollHandle, measured: f32) -> f32 {
+    let actual = f32::from(scroll.max_offset().height);
+    if actual > 0. { actual } else { measured }
+}
+
+struct ScrollbarDragState {
+    scroll: ScrollHandle,
+    grab_offset: Rc<RefCell<Option<f32>>>,
+    thumb_travel: f32,
+    measured_max_offset: f32,
+}
+
+struct ScrollbarDragView;
+
+impl Render for ScrollbarDragView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(1.)).h(px(1.))
     }
-    format!("{}…", &text[..boundaries[low]])
+}
+
+fn body_scrollbar(
+    id: impl Into<gpui::ElementId>,
+    scroll: ScrollHandle,
+    font_size: f32,
+    line_count: usize,
+) -> impl IntoElement {
+    let viewport_height = three_line_height(font_size);
+    let content_height = line_count as f32 * font_size * TEXT_LINE_HEIGHT_RATIO;
+    let measured_max_offset = (content_height - viewport_height).max(0.);
+    let max_offset = scroll_max_offset(&scroll, measured_max_offset);
+    let scroll_top = (-f32::from(scroll.offset().y)).max(0.);
+    let (thumb_height, thumb_top) =
+        scrollbar_thumb(viewport_height, viewport_height + max_offset, scroll_top);
+    let thumb_travel = (viewport_height - thumb_height).max(0.);
+    let drag_state = ScrollbarDragState {
+        scroll: scroll.clone(),
+        grab_offset: Rc::new(RefCell::new(None)),
+        thumb_travel,
+        measured_max_offset,
+    };
+    let press_scroll = scroll.clone();
+    let press_grab_offset = drag_state.grab_offset.clone();
+
+    div()
+        .id(id)
+        .w(px(BODY_SCROLLBAR_WIDTH))
+        .h(px(viewport_height))
+        .flex_none()
+        .rounded_xs()
+        .bg(theme::bar())
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, _, _| {
+            let track_top = f32::from(press_scroll.bounds().top());
+            let mouse_y = f32::from(event.position.y);
+            *press_grab_offset.borrow_mut() =
+                Some((mouse_y - track_top - thumb_top).clamp(0., thumb_height));
+        })
+        .on_drag(drag_state, |_, _, _, cx| cx.new(|_| ScrollbarDragView))
+        .on_drag_move(|event, window, cx| {
+            let (scroll, grab_offset, thumb_travel, measured_max_offset) = {
+                let drag: &ScrollbarDragState = event.drag(cx);
+                (
+                    drag.scroll.clone(),
+                    *drag.grab_offset.borrow(),
+                    drag.thumb_travel,
+                    drag.measured_max_offset,
+                )
+            };
+            let Some(grab_offset) = grab_offset else {
+                return;
+            };
+            if thumb_travel <= 0. {
+                return;
+            }
+            let track_top = f32::from(event.bounds.top());
+            let mouse_y = f32::from(event.event.position.y);
+            let thumb_top = (mouse_y - track_top - grab_offset).clamp(0., thumb_travel);
+            let max_offset = scroll_max_offset(&scroll, measured_max_offset);
+            scroll.set_offset(point(px(0.), px(-(thumb_top / thumb_travel) * max_offset)));
+            window.refresh();
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .absolute()
+                .top(px(thumb_top))
+                .left(px(0.))
+                .w_full()
+                .h(px(thumb_height))
+                .rounded_xs()
+                .bg(theme::muted()),
+        )
 }
 
 fn continuous_text(text: &str, mute_extra: bool) -> StyledText {
@@ -1346,27 +1372,6 @@ fn continuous_text(text: &str, mute_extra: bool) -> StyledText {
     styled
 }
 
-fn text_toggle_button(
-    id: impl Into<gpui::ElementId>,
-    expanded: bool,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .min_w(px(44.))
-        .min_h(px(44.))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_xs()
-        .text_color(theme::link())
-        .hover(|s| s.underline())
-        .focus(|s| s.border_2().border_color(theme::accent()))
-        .tab_index(0)
-        .on_click(handler)
-        .child(if expanded { "Show less" } else { "Show more" })
-}
-
 fn split_translation(text: &str) -> (&str, &str) {
     match text.find('\n') {
         Some(i) => (text[..i].trim(), text[i + 1..].trim()),
@@ -1376,40 +1381,22 @@ fn split_translation(text: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::collapse_to_three_lines;
+    use super::scrollbar_thumb;
 
-    fn fixed_width_lines(text: &str, width: usize) -> usize {
-        text.split('\n')
-            .map(|line| line.chars().count().max(1).div_ceil(width))
-            .sum()
+    #[test]
+    fn scrollbar_thumb_reaches_bottom_at_end() {
+        let (thumb_height, initial_top) = scrollbar_thumb(90., 180., 0.);
+        let (_, end_top) = scrollbar_thumb(90., 180., 90.);
+
+        assert_eq!(thumb_height, 45.);
+        assert_eq!(initial_top, 0.);
+        assert_eq!(end_top, 45.);
+        assert_eq!(end_top + thumb_height, 90.);
     }
 
     #[test]
-    fn collapse_keeps_text_that_fits() {
-        let text = "one\ntwo\nthree";
-        assert_eq!(
-            collapse_to_three_lines(text, |candidate| fixed_width_lines(candidate, 10)),
-            text
-        );
-    }
-
-    #[test]
-    fn collapse_adds_ellipsis_without_using_fourth_line() {
-        assert_eq!(
-            collapse_to_three_lines("one\ntwo\nthree\nfour", |candidate| {
-                fixed_width_lines(candidate, 10)
-            }),
-            "one\ntwo\nthree…"
-        );
-    }
-
-    #[test]
-    fn collapse_uses_available_width() {
-        assert_eq!(
-            collapse_to_three_lines("abcdefghijklmnopqrstuvwxyz0123456789", |candidate| {
-                fixed_width_lines(candidate, 10)
-            }),
-            "abcdefghijklmnopqrstuvwxyz012…"
-        );
+    fn scrollbar_thumb_has_minimum_draggable_size() {
+        let (thumb_height, _) = scrollbar_thumb(90., 1800., 0.);
+        assert_eq!(thumb_height, 18.);
     }
 }
