@@ -896,6 +896,7 @@ impl PopupView {
                         el.max_h(px(theme::RESULT_BODY_MAX_H))
                             .overflow_y_scroll()
                             .track_scroll(&self.query_body_scroll)
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     })
                     .child(query),
             )
@@ -1214,6 +1215,7 @@ impl PopupView {
                                         })
                                         .when(collapsible && body_expanded, |el| {
                                             el.track_scroll(&body_scroll)
+                                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                                         })
                                         .child(continuous_text(&display_body, ok)),
                                 )
