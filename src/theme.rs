@@ -51,11 +51,7 @@ pub const POPUP_HEIGHT: f32 = 580.0;
 /// ~5 lines of `text_sm` (0.875rem × φ line-height at 16px rem).
 pub const RESULT_BODY_MAX_H: f32 = 115.0;
 pub const QUERY_TEXT_BASE: f32 = 20.0;
-pub const QUERY_TEXT_COMPACT: f32 = 18.0;
-pub const QUERY_TEXT_DENSE: f32 = 15.0;
 pub const RESULT_TEXT_BASE: f32 = 14.0;
-pub const RESULT_TEXT_COMPACT: f32 = 12.0;
-pub const RESULT_TEXT_DENSE: f32 = 11.0;
 pub const SETTINGS_WIDTH: f32 = 760.0;
 pub const SETTINGS_HEIGHT: f32 = 560.0;
 pub const SETTINGS_SIDEBAR: f32 = 168.0;
