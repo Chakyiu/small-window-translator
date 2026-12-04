@@ -40,7 +40,7 @@ pub fn run(open_settings: bool) {
         cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitApp, None)]);
         cx.bind_keys([gpui::KeyBinding::new("ctrl-q", QuitApp, None)]);
 
-        let tray = build_tray();
+        let tray = build_tray(menu_bar_item_visible(&config));
         let (tray_icon, translate_id, settings_id, vocab_id, quit_id) = match tray {
             Some(pack) => (
                 Some(pack.icon),
@@ -85,7 +85,7 @@ pub fn run(open_settings: bool) {
                             vocab: None,
                             _hotkeys: manager,
                             current_hotkey: registered,
-                            _tray: tray_icon,
+                            tray: tray_icon,
                             translate_id,
                             settings_id,
                             vocab_id,
@@ -111,7 +111,7 @@ struct Hub {
     vocab: Option<WindowHandle<VocabView>>,
     _hotkeys: Option<GlobalHotKeyManager>,
     current_hotkey: Option<global_hotkey::hotkey::HotKey>,
-    _tray: Option<TrayIcon>,
+    tray: Option<TrayIcon>,
     translate_id: Option<tray_icon::menu::MenuId>,
     settings_id: Option<tray_icon::menu::MenuId>,
     vocab_id: Option<tray_icon::menu::MenuId>,
@@ -201,12 +201,21 @@ impl Hub {
             }
             AppCommand::ReloadConfig => {
                 self.config = Config::load();
+                self.apply_menu_bar_visibility();
                 if let Some(manager) = self._hotkeys.as_ref() {
                     if let Some(old) = self.current_hotkey.take() {
                         let _ = manager.unregister(old);
                     }
                     self.current_hotkey = register_hotkey(manager, &self.config.hotkey);
                 }
+            }
+        }
+    }
+
+    fn apply_menu_bar_visibility(&self) {
+        if let Some(tray) = self.tray.as_ref() {
+            if let Err(err) = tray.set_visible(menu_bar_item_visible(&self.config)) {
+                eprintln!("swtrans: failed to update menu-bar visibility: {err}");
             }
         }
     }
@@ -500,7 +509,11 @@ struct TrayPack {
     quit_id: tray_icon::menu::MenuId,
 }
 
-fn build_tray() -> Option<TrayPack> {
+fn menu_bar_item_visible(config: &Config) -> bool {
+    !cfg!(target_os = "macos") || config.show_in_menu_bar
+}
+
+fn build_tray(visible: bool) -> Option<TrayPack> {
     let translate = MenuItem::new("Translate selection", true, None);
     let settings = MenuItem::new("Settings", true, None);
     let vocab = MenuItem::new("Saved words", true, None);
@@ -522,6 +535,9 @@ fn build_tray() -> Option<TrayPack> {
         .with_icon(make_icon())
         .build()
         .ok()?;
+    if let Err(err) = icon.set_visible(visible) {
+        eprintln!("swtrans: failed to set menu-bar visibility: {err}");
+    }
     Some(TrayPack {
         icon,
         translate_id,
@@ -601,4 +617,20 @@ fn dict_icon_rgba() -> Vec<u8> {
     put(&mut rgba, 46, 60, RIBBON);
 
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_bar_visibility_only_applies_on_macos() {
+        let mut config = Config::default();
+        assert!(menu_bar_item_visible(&config));
+        config.show_in_menu_bar = false;
+        #[cfg(target_os = "macos")]
+        assert!(!menu_bar_item_visible(&config));
+        #[cfg(not(target_os = "macos"))]
+        assert!(menu_bar_item_visible(&config));
+    }
 }

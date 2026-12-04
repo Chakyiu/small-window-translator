@@ -338,6 +338,17 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn toggle_show_in_menu_bar(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.show_in_menu_bar = !self.config.show_in_menu_bar;
+        self.mark_dirty();
+        cx.notify();
+    }
+
     fn start_record(&mut self, _: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.recording = true;
         self.status = "Recording hotkey — press the shortcut".into();
@@ -578,6 +589,21 @@ impl SettingsView {
                         "Launch swtrans in the tray when you log in.",
                     )),
             )
+            .when(cfg!(target_os = "macos"), |el| {
+                el.child(
+                    ui::card()
+                        .child(ui::label("MENU BAR"))
+                        .child(ui::toggle(
+                            "show-in-menu-bar",
+                            "Show in menu bar",
+                            self.config.show_in_menu_bar,
+                            cx.listener(Self::toggle_show_in_menu_bar),
+                        ))
+                        .child(ui::subtitle(
+                            "Save to apply. While hidden, open Settings with the hotkey or swtrans settings.",
+                        )),
+                )
+            })
             .child(ui::banner(
                 if self.permission_ok {
                     ui::BannerKind::Ok

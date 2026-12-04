@@ -14,6 +14,7 @@ pub struct Config {
     pub target_lang: String,
     pub ipc_port: u16,
     pub start_at_login: bool,
+    pub show_in_menu_bar: bool,
     pub deepl: DeepLConfig,
     pub openai: OpenAiConfig,
     pub libre: LibreConfig,
@@ -30,6 +31,7 @@ impl Default for Config {
             target_lang: "zh".to_string(),
             ipc_port: DEFAULT_IPC_PORT,
             start_at_login: false,
+            show_in_menu_bar: true,
             deepl: DeepLConfig::default(),
             openai: OpenAiConfig::default(),
             libre: LibreConfig::default(),
@@ -213,6 +215,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.target_lang = "ja".into();
         cfg.deepl.api_key = "secret".into();
+        cfg.show_in_menu_bar = false;
         cfg.save_to(&path).unwrap();
         let loaded = Config::load_from(&path).unwrap();
         assert_eq!(loaded.target_lang, "ja");
@@ -220,6 +223,13 @@ mod tests {
         assert!(!loaded.google.enabled);
         assert!(loaded.youdao.enabled);
         assert!(loaded.apple.enabled);
+        assert!(!loaded.show_in_menu_bar);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_menu_bar_preference_defaults_visible() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.show_in_menu_bar);
     }
 }
