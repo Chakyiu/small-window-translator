@@ -327,7 +327,7 @@ impl PopupView {
     fn speak_query(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let lang = self.display_source_code().to_string();
         let text = self.query.clone();
-        self.toggle_speak(SpeakTarget::Query, &text, &lang, cx);
+        self.toggle_speak(SpeakTarget::Query, &text, &lang, tts::SpeechMode::System, cx);
     }
 
     fn speak_result(
@@ -338,21 +338,47 @@ impl PopupView {
         cx: &mut Context<Self>,
     ) {
         let Some(TranslateResult {
-            output: Ok(text), ..
+            provider,
+            output: Ok(text),
         }) = self.results.get(index)
         else {
             return;
         };
+        if matches!(*provider, "Youdao" | "Dictionary") {
+            if let Some(word) = selected_word(&self.query).map(str::to_string) {
+                let mode = if *provider == "Youdao" {
+                    tts::SpeechMode::Youdao
+                } else {
+                    tts::SpeechMode::NaturalSystem
+                };
+                let lang = word_speech_lang(&word, &self.source_lang, self.display_source_code());
+                self.toggle_speak(SpeakTarget::Result(index), &word, &lang, mode, cx);
+                return;
+            }
+        }
         let (primary, _) = split_translation(text);
         let spoken = primary.to_string();
         if spoken.is_empty() {
             return;
         }
         let lang = self.target_lang.clone();
-        self.toggle_speak(SpeakTarget::Result(index), &spoken, &lang, cx);
+        self.toggle_speak(
+            SpeakTarget::Result(index),
+            &spoken,
+            &lang,
+            tts::SpeechMode::System,
+            cx,
+        );
     }
 
-    fn toggle_speak(&mut self, target: SpeakTarget, text: &str, lang: &str, cx: &mut Context<Self>) {
+    fn toggle_speak(
+        &mut self,
+        target: SpeakTarget,
+        text: &str,
+        lang: &str,
+        mode: tts::SpeechMode,
+        cx: &mut Context<Self>,
+    ) {
         if self.speaking == Some(target) && tts::is_speaking() {
             tts::stop();
             self.speaking = None;
@@ -360,7 +386,7 @@ impl PopupView {
             cx.notify();
             return;
         }
-        match tts::speak(text, lang) {
+        match tts::speak_with(text, lang, mode) {
             Ok(()) => {
                 self.speaking = Some(target);
                 self.status = "Speaking".into();
@@ -1379,9 +1405,37 @@ fn split_translation(text: &str) -> (&str, &str) {
     }
 }
 
+fn word_speech_lang(word: &str, configured: &str, detected: &str) -> String {
+    if configured != "auto" && !configured.is_empty() {
+        return configured.to_string();
+    }
+    let ascii_letters = word.chars().any(|c| c.is_ascii_alphabetic())
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '\'');
+    if ascii_letters {
+        "en".to_string()
+    } else {
+        detected.to_string()
+    }
+}
+
+fn selected_word(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let word = text.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
+    if word.is_empty() {
+        None
+    } else {
+        Some(word)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::scrollbar_thumb;
+    use super::{scrollbar_thumb, selected_word, word_speech_lang};
 
     #[test]
     fn scrollbar_thumb_reaches_bottom_at_end() {
@@ -1398,5 +1452,28 @@ mod tests {
     fn scrollbar_thumb_has_minimum_draggable_size() {
         let (thumb_height, _) = scrollbar_thumb(90., 1800., 0.);
         assert_eq!(thumb_height, 18.);
+    }
+
+    #[test]
+    fn selected_word_accepts_one_word_and_trims_punctuation() {
+        assert_eq!(selected_word(" hello "), Some("hello"));
+        assert_eq!(selected_word("“hello”"), Some("hello"));
+        assert_eq!(selected_word("don't"), Some("don't"));
+        assert_eq!(selected_word("你好"), Some("你好"));
+    }
+
+    #[test]
+    fn selected_word_rejects_phrases() {
+        assert_eq!(selected_word("two words"), None);
+        assert_eq!(selected_word("hello\nworld"), None);
+        assert_eq!(selected_word(""), None);
+    }
+
+    #[test]
+    fn word_speech_lang_uses_english_for_ascii_words_on_auto() {
+        assert_eq!(word_speech_lang("apple", "auto", "fr"), "en");
+        assert_eq!(word_speech_lang("don't", "auto", "auto"), "en");
+        assert_eq!(word_speech_lang("bonjour", "fr", "fr"), "fr");
+        assert_eq!(word_speech_lang("你好", "auto", "zh"), "zh");
     }
 }
