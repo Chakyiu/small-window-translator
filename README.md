@@ -18,6 +18,7 @@ Select text in any app, press a hotkey, get a small popup with translations.
 - Save words to a local SQLite list and review them later
 - Settings window: hotkey, start at login, languages, keys, IPC port
 - Tray menu: Translate selection, Settings, Saved words, Quit
+- On macOS, Settings includes **Show in menu bar** to hide or restore the menu-bar item
 - Local trigger for Wayland and scripts (`swtrans translate-selection`)
 
 ## Install
