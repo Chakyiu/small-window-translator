@@ -325,9 +325,12 @@ impl PopupView {
     }
 
     fn speak_query(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let lang = self.display_source_code().to_string();
-        let text = self.query.clone();
-        self.toggle_speak(SpeakTarget::Query, &text, &lang, tts::SpeechMode::System, cx);
+        let (text, lang, mode) = query_speech(
+            &self.query,
+            &self.source_lang,
+            self.display_source_code(),
+        );
+        self.toggle_speak(SpeakTarget::Query, &text, &lang, mode, cx);
     }
 
     fn speak_result(
@@ -1405,6 +1408,18 @@ fn split_translation(text: &str) -> (&str, &str) {
     }
 }
 
+fn query_speech(
+    text: &str,
+    configured: &str,
+    detected: &str,
+) -> (String, String, tts::SpeechMode) {
+    if let Some(word) = selected_word(text) {
+        let lang = word_speech_lang(word, configured, detected);
+        return (word.to_string(), lang, tts::SpeechMode::Youdao);
+    }
+    (text.to_string(), detected.to_string(), tts::SpeechMode::System)
+}
+
 fn word_speech_lang(word: &str, configured: &str, detected: &str) -> String {
     if configured != "auto" && !configured.is_empty() {
         return configured.to_string();
@@ -1435,7 +1450,8 @@ fn selected_word(text: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{scrollbar_thumb, selected_word, word_speech_lang};
+    use super::{query_speech, scrollbar_thumb, selected_word, word_speech_lang};
+    use crate::tts::SpeechMode;
 
     #[test]
     fn scrollbar_thumb_reaches_bottom_at_end() {
@@ -1475,5 +1491,29 @@ mod tests {
         assert_eq!(word_speech_lang("don't", "auto", "auto"), "en");
         assert_eq!(word_speech_lang("bonjour", "fr", "fr"), "fr");
         assert_eq!(word_speech_lang("你好", "auto", "zh"), "zh");
+    }
+
+    #[test]
+    fn query_speech_uses_youdao_for_single_words() {
+        assert_eq!(
+            query_speech("Reuse", "auto", "en"),
+            ("Reuse".to_string(), "en".to_string(), SpeechMode::Youdao)
+        );
+        assert_eq!(
+            query_speech("bonjour", "fr", "fr"),
+            ("bonjour".to_string(), "fr".to_string(), SpeechMode::Youdao)
+        );
+    }
+
+    #[test]
+    fn query_speech_keeps_system_voice_for_phrases() {
+        assert_eq!(
+            query_speech("two words", "auto", "en"),
+            (
+                "two words".to_string(),
+                "en".to_string(),
+                SpeechMode::System
+            )
+        );
     }
 }

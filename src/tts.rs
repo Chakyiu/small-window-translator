@@ -39,7 +39,7 @@ static PLAYBACK: Mutex<Option<Playback>> = Mutex::new(None);
 
 const MAX_CHARS: usize = 2000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechMode {
     System,
     NaturalSystem,
