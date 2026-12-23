@@ -1,12 +1,12 @@
+use crate::AppCommand;
 use crate::autostart;
-use crate::config::{Config, DEFAULT_HOTKEY};
+use crate::config::{AiProvider, Config, DEFAULT_AI_PROMPT, DEFAULT_HOTKEY};
 use crate::permissions;
 use crate::theme;
 use crate::translate;
 use crate::ui;
 use crate::update;
 use crate::vocab;
-use crate::AppCommand;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyBinding, KeyDownEvent, SharedString,
     Window, actions, div, prelude::*, px,
@@ -31,6 +31,7 @@ pub fn bind_keys(cx: &mut App) {
 enum Page {
     General,
     Providers,
+    Ai,
     Advanced,
 }
 
@@ -45,6 +46,19 @@ enum Field {
     LibreEndpoint,
     LibreKey,
     IpcPort,
+    AiEnable,
+    AiChipOpenAi,
+    AiChipGemini,
+    AiChipAnthropic,
+    AiChipCompat,
+    AiKey,
+    AiBase,
+    AiModel,
+    AiThinking,
+    AiPrompt,
+    AiReset,
+    AiClose,
+    AiSave,
 }
 
 pub struct SettingsView {
@@ -160,7 +174,12 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn open_config(&mut self, _: &gpui::MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_config(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Ok(path) = Config::config_path() {
             let _ = self.config.save();
             self.dirty = false;
@@ -185,7 +204,12 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn check_update(&mut self, _: &gpui::MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn check_update(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.update_checking || self.update_installing {
             return;
         }
@@ -206,8 +230,7 @@ impl SettingsView {
                     Ok(outcome) => {
                         this.update_url = outcome.open_url().map(str::to_string);
                         this.update_open_label = outcome.open_label();
-                        this.update_installable =
-                            outcome.installable().cloned();
+                        this.update_installable = outcome.installable().cloned();
                         this.update_message = outcome.message().into();
                     }
                     Err(err) => {
@@ -248,13 +271,11 @@ impl SettingsView {
                 this.update_installing = false;
                 match result {
                     Ok(()) => {
-                        this.update_message =
-                            "Update will finish after the app closes…".into();
+                        this.update_message = "Update will finish after the app closes…".into();
                         let _ = tx.send(AppCommand::Quit);
                     }
                     Err(err) => {
-                        this.update_message =
-                            format!("Update failed: {err}").into();
+                        this.update_message = format!("Update failed: {err}").into();
                     }
                 }
                 cx.notify();
@@ -277,6 +298,12 @@ impl SettingsView {
     fn go_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.recording = false;
+        self.active = match page {
+            Page::General => Field::Hotkey,
+            Page::Providers => Field::DeeplKey,
+            Page::Ai => Field::AiEnable,
+            Page::Advanced => Field::IpcPort,
+        };
         cx.notify();
     }
 
@@ -327,6 +354,35 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn toggle_ai(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.config.ai.enabled = !self.config.ai.enabled;
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn toggle_ai_thinking(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.ai.allow_thinking = !self.config.ai.allow_thinking;
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn set_ai_provider(&mut self, provider: AiProvider, cx: &mut Context<Self>) {
+        self.config.ai.provider = provider;
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn reset_ai_prompt(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.config.ai.prompt = DEFAULT_AI_PROMPT.to_string();
+        self.mark_dirty();
+        cx.notify();
+    }
+
     fn toggle_start_at_login(
         &mut self,
         _: &gpui::MouseUpEvent,
@@ -349,7 +405,12 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn start_record(&mut self, _: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_record(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.recording = true;
         self.status = "Recording hotkey — press the shortcut".into();
         window.focus(&self.focus);
@@ -403,13 +464,25 @@ impl SettingsView {
             cx.notify();
             return;
         }
+        if self.page == Page::Ai
+            && (key == "enter" || key == "space")
+            && self.activate_ai_control(window, cx)
+        {
+            return;
+        }
+        if key == "enter" && self.active == Field::AiPrompt {
+            self.config.ai.prompt.push('\n');
+            self.mark_dirty();
+            cx.notify();
+            return;
+        }
         if key == "backspace" || key == "delete" {
             if self.active == Field::IpcPort {
                 let mut s = self.config.ipc_port.to_string();
                 s.pop();
                 self.config.ipc_port = s.parse().unwrap_or(0);
                 self.mark_dirty();
-            } else {
+            } else if self.active_string_opt().is_some() {
                 self.active_string().pop();
                 self.mark_dirty();
             }
@@ -431,12 +504,78 @@ impl SettingsView {
                             self.mark_dirty();
                         }
                     }
-                } else {
+                } else if self.active_string_opt().is_some() {
                     self.active_string().push_str(ch);
                     self.mark_dirty();
                 }
                 cx.notify();
             }
+        }
+    }
+
+    fn activate_ai_control(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.active {
+            Field::AiEnable => {
+                self.config.ai.enabled = !self.config.ai.enabled;
+                self.mark_dirty();
+                cx.notify();
+                true
+            }
+            Field::AiChipOpenAi => {
+                self.set_ai_provider(AiProvider::Openai, cx);
+                true
+            }
+            Field::AiChipGemini => {
+                self.set_ai_provider(AiProvider::Gemini, cx);
+                true
+            }
+            Field::AiChipAnthropic => {
+                self.set_ai_provider(AiProvider::Anthropic, cx);
+                true
+            }
+            Field::AiChipCompat => {
+                self.set_ai_provider(AiProvider::OpenaiCompatible, cx);
+                true
+            }
+            Field::AiThinking => {
+                self.config.ai.allow_thinking = !self.config.ai.allow_thinking;
+                self.mark_dirty();
+                cx.notify();
+                true
+            }
+            Field::AiReset => {
+                self.config.ai.prompt = DEFAULT_AI_PROMPT.to_string();
+                self.mark_dirty();
+                cx.notify();
+                true
+            }
+            Field::AiClose => {
+                self.close(&CloseSettings, window, cx);
+                true
+            }
+            Field::AiSave => {
+                self.persist(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn active_string_opt(&mut self) -> Option<&mut String> {
+        match self.active {
+            Field::Hotkey
+            | Field::DeeplKey
+            | Field::OpenAiKey
+            | Field::OpenAiBase
+            | Field::OpenAiModel
+            | Field::WhisperModel
+            | Field::LibreEndpoint
+            | Field::LibreKey
+            | Field::AiKey
+            | Field::AiBase
+            | Field::AiModel
+            | Field::AiPrompt => Some(self.active_string()),
+            _ => None,
         }
     }
 
@@ -451,6 +590,11 @@ impl SettingsView {
             Field::LibreEndpoint => &mut self.config.libre.endpoint,
             Field::LibreKey => &mut self.config.libre.api_key,
             Field::IpcPort => unreachable!("port uses numeric editor"),
+            Field::AiKey => &mut self.config.ai.selected_mut().api_key,
+            Field::AiBase => &mut self.config.ai.selected_mut().base_url,
+            Field::AiModel => &mut self.config.ai.selected_mut().model,
+            Field::AiPrompt => &mut self.config.ai.prompt,
+            _ => unreachable!("non-text field"),
         }
     }
 }
@@ -462,7 +606,8 @@ impl Focusable for SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = f64::from(window.viewport_size().width) < 640.0;
         ui::page()
             .id("settings")
             .key_context("Settings")
@@ -472,13 +617,14 @@ impl Render for SettingsView {
             .on_key_down(cx.listener(Self::on_key))
             .flex()
             .flex_col()
+            .when(narrow, |el| el.child(self.tab_strip(cx)))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(self.sidebar(cx))
+                    .when(!narrow, |el| el.child(self.sidebar(cx)))
                     .child(self.body(cx)),
             )
             .child(self.footer(cx))
@@ -541,7 +687,49 @@ impl SettingsView {
                 cx.listener(|this, _, _, cx| this.go_page(Page::Providers, cx)),
             ))
             .child(ui::nav_item(
+                "nav-ai",
+                "AI",
+                self.page == Page::Ai,
+                cx.listener(|this, _, _, cx| this.go_page(Page::Ai, cx)),
+            ))
+            .child(ui::nav_item(
                 "nav-advanced",
+                "Advanced",
+                self.page == Page::Advanced,
+                cx.listener(|this, _, _, cx| this.go_page(Page::Advanced, cx)),
+            ))
+    }
+
+    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .px_2()
+            .py_2()
+            .border_b_1()
+            .border_color(theme::border())
+            .bg(theme::bg())
+            .child(ui::nav_item(
+                "tab-general",
+                "General",
+                self.page == Page::General,
+                cx.listener(|this, _, _, cx| this.go_page(Page::General, cx)),
+            ))
+            .child(ui::nav_item(
+                "tab-providers",
+                "Providers",
+                self.page == Page::Providers,
+                cx.listener(|this, _, _, cx| this.go_page(Page::Providers, cx)),
+            ))
+            .child(ui::nav_item(
+                "tab-ai",
+                "AI",
+                self.page == Page::Ai,
+                cx.listener(|this, _, _, cx| this.go_page(Page::Ai, cx)),
+            ))
+            .child(ui::nav_item(
+                "tab-advanced",
                 "Advanced",
                 self.page == Page::Advanced,
                 cx.listener(|this, _, _, cx| this.go_page(Page::Advanced, cx)),
@@ -552,6 +740,7 @@ impl SettingsView {
         let content = match self.page {
             Page::General => self.general_page(cx),
             Page::Providers => self.providers_page(cx),
+            Page::Ai => self.ai_page(cx),
             Page::Advanced => self.advanced_page(cx),
         };
         div()
@@ -855,6 +1044,175 @@ impl SettingsView {
             )
     }
 
+    fn ai_page(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let provider = self.config.ai.provider;
+        let creds = self.config.ai.selected().clone();
+        let warning = self.config.ai.missing_setup_warning();
+        let prompt_shown = if self.config.ai.prompt.is_empty() {
+            DEFAULT_AI_PROMPT.to_string()
+        } else {
+            self.config.ai.prompt.clone()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(ui::heading("AI translation"))
+            .child(ui::subtitle(
+                "Optional. Off by default. Youdao, DeepL, and the other translators stay as they are.",
+            ))
+            .when_some(warning, |el, text| {
+                el.child(ui::banner(ui::BannerKind::Warn, text))
+            })
+            .child(
+                ui::card()
+                    .child(ui::label("ENABLE"))
+                    .child(ai_toggle(
+                        "ai-on",
+                        "Use AI translation",
+                        self.config.ai.enabled,
+                        self.active == Field::AiEnable,
+                        cx.listener(Self::toggle_ai),
+                    ))
+                    .child(ui::subtitle(
+                        "Adds one extra result card. Existing translators keep running.",
+                    )),
+            )
+            .child(
+                ui::card()
+                    .child(ui::label("PROVIDER"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(ai_chip(
+                                "ai-openai",
+                                "OpenAI",
+                                provider == AiProvider::Openai,
+                                self.active == Field::AiChipOpenAi,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_ai_provider(AiProvider::Openai, cx)
+                                }),
+                            ))
+                            .child(ai_chip(
+                                "ai-gemini",
+                                "Gemini",
+                                provider == AiProvider::Gemini,
+                                self.active == Field::AiChipGemini,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_ai_provider(AiProvider::Gemini, cx)
+                                }),
+                            ))
+                            .child(ai_chip(
+                                "ai-anthropic",
+                                "Anthropic",
+                                provider == AiProvider::Anthropic,
+                                self.active == Field::AiChipAnthropic,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_ai_provider(AiProvider::Anthropic, cx)
+                                }),
+                            ))
+                            .child(ai_chip(
+                                "ai-compat",
+                                "OpenAI-compatible",
+                                provider == AiProvider::OpenaiCompatible,
+                                self.active == Field::AiChipCompat,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_ai_provider(AiProvider::OpenaiCompatible, cx)
+                                }),
+                            )),
+                    )
+                    .child(ui::subtitle(
+                        "Each provider keeps its own key, base URL, and model when you switch.",
+                    )),
+            )
+            .child(
+                ui::card()
+                    .child(ui::label(provider.settings_label().to_ascii_uppercase()))
+                    .child(ui::field(
+                        "ai-key",
+                        "API key",
+                        mask_if_long(&creds.api_key, self.active == Field::AiKey),
+                        provider.key_placeholder(),
+                        self.active == Field::AiKey,
+                        cx.listener(|this, ev, window, cx| {
+                            this.focus_field(Field::AiKey, ev, window, cx)
+                        }),
+                    ))
+                    .child(ui::field(
+                        "ai-base",
+                        "Base URL",
+                        creds.base_url.clone(),
+                        match provider {
+                            AiProvider::OpenaiCompatible => "http://localhost:11434/v1",
+                            AiProvider::Gemini => {
+                                "https://generativelanguage.googleapis.com/v1beta"
+                            }
+                            AiProvider::Anthropic => "https://api.anthropic.com",
+                            AiProvider::Openai => "https://api.openai.com/v1",
+                        },
+                        self.active == Field::AiBase,
+                        cx.listener(|this, ev, window, cx| {
+                            this.focus_field(Field::AiBase, ev, window, cx)
+                        }),
+                    ))
+                    .child(ui::field(
+                        "ai-model",
+                        "Model",
+                        creds.model.clone(),
+                        match provider {
+                            AiProvider::OpenaiCompatible => "llama3.2",
+                            AiProvider::Gemini => "gemini-3.5-flash-lite",
+                            AiProvider::Anthropic => "claude-haiku-5-5",
+                            AiProvider::Openai => "gpt-6-luna",
+                        },
+                        self.active == Field::AiModel,
+                        cx.listener(|this, ev, window, cx| {
+                            this.focus_field(Field::AiModel, ev, window, cx)
+                        }),
+                    ))
+                    .child(ui::subtitle(
+                        "Keys stay in the local config file. They are masked here, never logged, and never committed.",
+                    )),
+            )
+            .child(
+                ui::card()
+                    .child(ui::label("THINKING"))
+                    .child(ai_toggle(
+                        "ai-think",
+                        "Allow thinking",
+                        self.config.ai.allow_thinking,
+                        self.active == Field::AiThinking,
+                        cx.listener(Self::toggle_ai_thinking),
+                    ))
+                    .child(ui::subtitle(
+                        "Translation does not need reasoning. Leave this off unless a model requires it. Off maps to the lowest thinking setting each provider allows.",
+                    )),
+            )
+            .child(
+                ui::card()
+                    .child(ui::label("PROMPT"))
+                    .child(prompt_field(
+                        prompt_shown,
+                        self.active == Field::AiPrompt,
+                        cx.listener(|this, ev, window, cx| {
+                            this.focus_field(Field::AiPrompt, ev, window, cx)
+                        }),
+                    ))
+                    .child(ui::subtitle(
+                        "Placeholders: {text} {source_lang} {target_lang} {source_label} {target_label}",
+                    ))
+                    .child(ai_ghost(
+                        "reset-prompt",
+                        "Reset prompt",
+                        self.active == Field::AiReset,
+                        cx.listener(Self::reset_ai_prompt),
+                    )),
+            )
+    }
+
     fn advanced_page(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let path = Config::config_path()
             .map(|p| p.display().to_string())
@@ -925,16 +1283,26 @@ impl SettingsView {
                     .gap_2()
                     .items_center()
                     .child(ui::subtitle(if self.dirty { "Unsaved" } else { "" }))
-                    .child(ui::ghost_button(
+                    .child(ai_ghost(
                         "settings-footer-close",
                         if self.embedded { "Back" } else { "Close" },
+                        self.page == Page::Ai && self.active == Field::AiClose,
                         cx.listener(Self::close_click),
                     ))
-                    .child(ui::primary_button(
-                        "save",
-                        "Save",
-                        cx.listener(Self::save),
-                    )),
+                    .child({
+                        let save = ui::primary_button("save", "Save", cx.listener(Self::save));
+                        div()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(
+                                if self.page == Page::Ai && self.active == Field::AiSave {
+                                    theme::accent()
+                                } else {
+                                    theme::card()
+                                },
+                            )
+                            .child(save)
+                    }),
             )
     }
 }
@@ -953,36 +1321,140 @@ fn next_field(current: Field, page: Page) -> Field {
             Field::LibreKey => Field::DeeplKey,
             _ => Field::DeeplKey,
         },
+        Page::Ai => match current {
+            Field::AiEnable => Field::AiChipOpenAi,
+            Field::AiChipOpenAi => Field::AiChipGemini,
+            Field::AiChipGemini => Field::AiChipAnthropic,
+            Field::AiChipAnthropic => Field::AiChipCompat,
+            Field::AiChipCompat => Field::AiKey,
+            Field::AiKey => Field::AiBase,
+            Field::AiBase => Field::AiModel,
+            Field::AiModel => Field::AiThinking,
+            Field::AiThinking => Field::AiPrompt,
+            Field::AiPrompt => Field::AiReset,
+            Field::AiReset => Field::AiClose,
+            Field::AiClose => Field::AiSave,
+            Field::AiSave => Field::AiEnable,
+            _ => Field::AiEnable,
+        },
     }
 }
 
-fn language_chips(current: &str, cx: &mut Context<SettingsView>) -> impl IntoElement {
+fn ai_toggle(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    on: bool,
+    focused: bool,
+    handler: impl Fn(&gpui::MouseUpEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
+        .min_h(px(44.))
         .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap_2()
-        .children(
-            translate::language_cycle()
-                .iter()
-                .enumerate()
-                .map(|(i, code)| {
-                    let selected = current == *code;
-                    let code_owned = (*code).to_string();
-                    ui::chip(
-                        ("lang", i),
-                        format!(
-                            "{}  {}",
-                            translate::language_flag(code),
-                            translate::language_short(code)
-                        ),
-                        selected,
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_language(&code_owned, cx);
-                        }),
-                    )
-                }),
-        )
+        .items_center()
+        .rounded_md()
+        .border_2()
+        .border_color(if focused {
+            theme::accent()
+        } else {
+            theme::card()
+        })
+        .child(ui::toggle(id, label, on, handler))
+}
+
+fn ai_chip(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    selected: bool,
+    focused: bool,
+    handler: impl Fn(&gpui::MouseUpEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .rounded_md()
+        .border_2()
+        .border_color(if focused {
+            theme::accent()
+        } else {
+            theme::card()
+        })
+        .child(ui::chip(id, label, selected, handler))
+}
+
+fn ai_ghost(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    focused: bool,
+    handler: impl Fn(&gpui::MouseUpEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .rounded_md()
+        .border_2()
+        .border_color(if focused {
+            theme::accent()
+        } else {
+            theme::card()
+        })
+        .child(ui::ghost_button(id, label, handler))
+}
+
+fn prompt_field(
+    value: String,
+    active: bool,
+    handler: impl Fn(&gpui::MouseUpEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let shown = if active { format!("{value}│") } else { value };
+    div()
+        .id("ai-prompt")
+        .min_h(px(132.))
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(if active { theme::field() } else { theme::bg() })
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .cursor_pointer()
+        .on_mouse_up(gpui::MouseButton::Left, handler)
+        .children(shown.split('\n').map(|line| {
+            div()
+                .text_sm()
+                .text_color(theme::text())
+                .child(if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                })
+        }))
+}
+
+fn language_chips(current: &str, cx: &mut Context<SettingsView>) -> impl IntoElement {
+    div().flex().flex_row().flex_wrap().gap_2().children(
+        translate::language_cycle()
+            .iter()
+            .enumerate()
+            .map(|(i, code)| {
+                let selected = current == *code;
+                let code_owned = (*code).to_string();
+                ui::chip(
+                    ("lang", i),
+                    format!(
+                        "{}  {}",
+                        translate::language_flag(code),
+                        translate::language_short(code)
+                    ),
+                    selected,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_language(&code_owned, cx);
+                    }),
+                )
+            }),
+    )
 }
 
 fn mask_if_long(value: &str, editing: bool) -> String {
