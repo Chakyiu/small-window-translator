@@ -2,6 +2,7 @@ use crate::config::Config;
 use anyhow::Result;
 use std::thread;
 
+mod ai;
 #[cfg(target_os = "macos")]
 mod apple;
 mod deepl;
@@ -102,8 +103,7 @@ pub fn language_label(code: &str) -> &'static str {
 
 pub fn language_cycle() -> &'static [&'static str] {
     &[
-        "en", "zh", "zh-tw", "ja", "ko", "fr", "de", "es", "pt", "ru", "it", "vi", "th", "id",
-        "ar",
+        "en", "zh", "zh-tw", "ja", "ko", "fr", "de", "es", "pt", "ru", "it", "vi", "th", "id", "ar",
     ]
 }
 
@@ -161,16 +161,25 @@ pub fn translate_all(cfg: &Config, text: &str) -> Vec<TranslateResult> {
             use_pro: cfg.deepl.use_pro,
         };
         let req = req.clone();
-        jobs.push((translator.id(), Box::new(move || translator.translate(&req))));
+        jobs.push((
+            translator.id(),
+            Box::new(move || translator.translate(&req)),
+        ));
     }
-    if cfg.openai.enabled && !cfg.openai.api_key.trim().is_empty() {
+    if cfg.openai.enabled
+        && !cfg.openai.api_key.trim().is_empty()
+        && !cfg.ai.skip_legacy_openai_translate()
+    {
         let translator = openai::OpenAiCompat {
             api_key: cfg.openai.api_key.clone(),
             base_url: cfg.openai.base_url.clone(),
             model: cfg.openai.model.clone(),
         };
         let req = req.clone();
-        jobs.push((translator.id(), Box::new(move || translator.translate(&req))));
+        jobs.push((
+            translator.id(),
+            Box::new(move || translator.translate(&req)),
+        ));
     }
     if cfg.libre.enabled && !cfg.libre.endpoint.trim().is_empty() {
         let translator = libre::LibreTranslate {
@@ -178,48 +187,68 @@ pub fn translate_all(cfg: &Config, text: &str) -> Vec<TranslateResult> {
             api_key: cfg.libre.api_key.clone(),
         };
         let req = req.clone();
-        jobs.push((translator.id(), Box::new(move || translator.translate(&req))));
+        jobs.push((
+            translator.id(),
+            Box::new(move || translator.translate(&req)),
+        ));
     }
     if cfg.google.enabled {
         let translator = google::GoogleUnofficial;
         let req = req.clone();
-        jobs.push((translator.id(), Box::new(move || translator.translate(&req))));
+        jobs.push((
+            translator.id(),
+            Box::new(move || translator.translate(&req)),
+        ));
     }
     if cfg.youdao.enabled {
         let translator = youdao::YoudaoDict;
         let req = req.clone();
-        jobs.push((translator.id(), Box::new(move || translator.translate(&req))));
+        jobs.push((
+            translator.id(),
+            Box::new(move || translator.translate(&req)),
+        ));
     }
     #[cfg(target_os = "macos")]
     if cfg.apple.enabled {
         let translator = apple::AppleDictionary;
         let req = req.clone();
-        jobs.push((translator.id(), Box::new(move || translator.translate(&req))));
+        jobs.push((
+            translator.id(),
+            Box::new(move || translator.translate(&req)),
+        ));
+    }
+    if cfg.ai.enabled {
+        let translator = ai::AiTranslator {
+            config: cfg.ai.clone(),
+        };
+        let req = req.clone();
+        jobs.push((
+            translator.id(),
+            Box::new(move || translator.translate(&req)),
+        ));
     }
 
     if jobs.is_empty() {
         return vec![TranslateResult {
             provider: "setup",
             output: Err(
-                "No provider is ready. Open Settings, enable Youdao, or add an API key."
-                    .into(),
+                "No provider is ready. Open Settings, enable Youdao, or add an API key.".into(),
             ),
         }];
     }
 
     let mut handles = Vec::new();
     for (id, job) in jobs {
-        handles.push((
-            id,
-            thread::spawn(move || job().map_err(|e| e.to_string())),
-        ));
+        handles.push((id, thread::spawn(move || job().map_err(|e| e.to_string()))));
     }
 
     handles
         .into_iter()
         .map(|(provider, handle)| TranslateResult {
             provider,
-            output: handle.join().unwrap_or_else(|_| Err("worker panicked".into())),
+            output: handle
+                .join()
+                .unwrap_or_else(|_| Err("worker panicked".into())),
         })
         .collect()
 }
@@ -252,5 +281,103 @@ mod tests {
         assert_eq!(language_flag("en"), "🇬🇧");
         assert_eq!(language_flag("zh-tw"), "🇭🇰");
         assert_eq!(language_flag("auto"), "🌐");
+    }
+
+    fn job_ids(cfg: &Config) -> Vec<&'static str> {
+        let mut ids = Vec::new();
+        if cfg.deepl.enabled && !cfg.deepl.api_key.trim().is_empty() {
+            ids.push("DeepL");
+        }
+        if cfg.openai.enabled
+            && !cfg.openai.api_key.trim().is_empty()
+            && !cfg.ai.skip_legacy_openai_translate()
+        {
+            ids.push("OpenAI");
+        }
+        if cfg.libre.enabled && !cfg.libre.endpoint.trim().is_empty() {
+            ids.push("LibreTranslate");
+        }
+        if cfg.google.enabled {
+            ids.push("Google");
+        }
+        if cfg.youdao.enabled {
+            ids.push("Youdao");
+        }
+        if cfg.ai.enabled {
+            ids.push(cfg.ai.provider.card_title());
+        }
+        ids
+    }
+
+    #[test]
+    fn ai_disabled_keeps_legacy_openai_job() {
+        let mut cfg = Config::default();
+        cfg.openai.api_key = "sk-test".into();
+        cfg.youdao.enabled = false;
+        cfg.deepl.enabled = false;
+        cfg.libre.enabled = false;
+        assert!(!cfg.ai.enabled);
+        assert_eq!(job_ids(&cfg), vec!["OpenAI"]);
+    }
+
+    #[test]
+    fn ai_ready_openai_skips_legacy_openai_card() {
+        let mut cfg = Config::default();
+        cfg.openai.api_key = "sk-legacy".into();
+        cfg.youdao.enabled = false;
+        cfg.deepl.enabled = false;
+        cfg.libre.enabled = false;
+        cfg.ai.enabled = true;
+        cfg.ai.openai.api_key = "sk-ai".into();
+        assert_eq!(job_ids(&cfg), vec!["OpenAI"]);
+        assert!(cfg.ai.skip_legacy_openai_translate());
+    }
+
+    #[test]
+    fn ai_enabled_not_ready_keeps_legacy_and_adds_error_card() {
+        let mut cfg = Config::default();
+        cfg.openai.api_key = "sk-legacy".into();
+        cfg.youdao.enabled = false;
+        cfg.deepl.enabled = false;
+        cfg.libre.enabled = false;
+        cfg.ai.enabled = true;
+        assert!(!cfg.ai.is_ready());
+        assert_eq!(job_ids(&cfg), vec!["OpenAI", "OpenAI"]);
+        assert_eq!(
+            cfg.ai.not_ready_error(),
+            "Add a OpenAI API key in Settings → AI."
+        );
+    }
+
+    #[test]
+    fn ai_gemini_ready_keeps_legacy_openai() {
+        let mut cfg = Config::default();
+        cfg.openai.api_key = "sk-legacy".into();
+        cfg.youdao.enabled = false;
+        cfg.deepl.enabled = false;
+        cfg.libre.enabled = false;
+        cfg.ai.enabled = true;
+        cfg.ai.provider = crate::config::AiProvider::Gemini;
+        cfg.ai.gemini.api_key = "gem-key".into();
+        assert_eq!(job_ids(&cfg), vec!["OpenAI", "Gemini"]);
+    }
+
+    #[test]
+    fn ai_not_ready_returns_error_card_without_replacing_others() {
+        let mut cfg = Config::default();
+        cfg.deepl.enabled = false;
+        cfg.openai.enabled = false;
+        cfg.libre.enabled = false;
+        cfg.google.enabled = false;
+        cfg.youdao.enabled = false;
+        cfg.apple.enabled = false;
+        cfg.ai.enabled = true;
+        let results = translate_all(&cfg, "Hello");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].provider, "OpenAI");
+        assert_eq!(
+            results[0].output.as_ref().unwrap_err(),
+            "Add a OpenAI API key in Settings → AI."
+        );
     }
 }
