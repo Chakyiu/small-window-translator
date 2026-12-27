@@ -38,6 +38,9 @@ pub fn provider_color(name: &str) -> Rgba {
     match name {
         "DeepL" => rgb(0x0f2b46),
         "OpenAI" => rgb(0x10a37f),
+        "Gemini" => rgb(0x1a73e8),
+        "Anthropic" => rgb(0xd97757),
+        "AI" => rgb(0x636366),
         "LibreTranslate" => rgb(0xe85d04),
         "Google" => rgb(0x4285f4),
         "Youdao" => rgb(0xe31c23),
